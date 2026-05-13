@@ -5,8 +5,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /code
 
-COPY ./requirements.txt /code/requirements.txt
+COPY ./pyproject.toml /code/pyproject.toml
+COPY ./README.md /code/README.md
+COPY ./src /code/src
 
-RUN pip install --no-cache --upgrade -r /code/requirements.txt
+RUN pip install --no-cache-dir --upgrade pip \
+    && pip install --no-cache-dir .
 
 CMD ["tail", "-f", "/dev/null"]

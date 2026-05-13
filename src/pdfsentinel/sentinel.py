@@ -1,7 +1,29 @@
 import json
+import multiprocessing as mp
+from queue import Empty
 from pathlib import Path
 
 from .helper import pymupdf
+
+
+def _run_file_analysis_worker(file_path, base_config, advanced_config, config, result_queue):
+    try:
+        sentinel = PDFSentinel(base_config=base_config)
+        sentinel.advanced_config = dict(advanced_config)
+        result = sentinel._file_analysis_sync(file_path, config=config)
+        result_queue.put({"ok": True, "result": result})
+    except Exception as exc:
+        result_queue.put({"ok": False, "error": repr(exc)})
+
+
+def _run_page_analysis_worker(file_path, page, base_config, advanced_config, config, result_queue):
+    try:
+        sentinel = PDFSentinel(base_config=base_config)
+        sentinel.advanced_config = dict(advanced_config)
+        result = sentinel._page_analysis_sync(file_path, page=page, config=config)
+        result_queue.put({"ok": True, "result": result})
+    except Exception as exc:
+        result_queue.put({"ok": False, "error": repr(exc)})
 
 
 class PDFSentinel:
@@ -10,6 +32,7 @@ class PDFSentinel:
         "max_image_pixels": 20_000_000,
         "max_vectors_operations": 1500,
         "max_raster_pixels": 30_000_000,
+        "document_load_timeout_seconds": 30,
     }
 
     ADVANCED_DEFAULT_CONFIG = {
@@ -89,6 +112,16 @@ class PDFSentinel:
                 "raster_estimate_pixels_300dpi": est_pixels,
             },
         }
+
+    @staticmethod
+    def _resolve_timeout_seconds(config, timeout_seconds):
+        if timeout_seconds is not None:
+            return timeout_seconds
+
+        if config is None:
+            return None
+
+        return config.get("document_load_timeout_seconds")
 
     def _evaluate_page_advanced(self, physical, images):
         errors_adv = []
@@ -175,7 +208,66 @@ class PDFSentinel:
 
         return data
 
-    def file_analysis(self, file_path, config=None, json_response=False):
+    def _build_timeout_file_result(self, file_path, timeout_seconds):
+        timeout_label = f"document_load_timeout:{float(timeout_seconds):g}s"
+        return {
+            "file_name": str(Path(file_path).name),
+            "pages": 0,
+            "is_file_safety": False,
+            "unsafe_pages": "",
+            "is_file_safety_advanced": False,
+            "unsafe_pages_advanced": "",
+            "results": [],
+            "errors": [timeout_label],
+            "errors_advanced": [timeout_label],
+        }
+
+    def _build_timeout_page_result(self, file_path, page, timeout_seconds):
+        timeout_label = f"document_load_timeout:{float(timeout_seconds):g}s"
+        return {
+            "file_name": str(Path(file_path).name),
+            "page": page,
+            "is_page_safety": False,
+            "errors": [timeout_label],
+            "is_page_safety_advanced": False,
+            "errors_advanced": [timeout_label],
+            "metrics": {"physical": {}, "images": [], "vector": {}, "text": {}},
+            "summary": {
+                "page_width_pt": 0.0,
+                "page_height_pt": 0.0,
+                "max_embedded_image_pixels": 0,
+                "vector_path_count": 0,
+                "raster_estimate_pixels_300dpi": 0,
+            },
+        }
+
+    def _run_with_timeout(self, worker, worker_args, timeout_seconds):
+        if float(timeout_seconds) <= 0:
+            raise ValueError("timeout_seconds must be greater than 0")
+
+        start_method = "fork" if "fork" in mp.get_all_start_methods() else "spawn"
+        ctx = mp.get_context(start_method)
+        result_queue = ctx.Queue()
+        process = ctx.Process(target=worker, args=(*worker_args, result_queue))
+        process.start()
+        process.join(float(timeout_seconds))
+
+        if process.is_alive():
+            process.terminate()
+            process.join()
+            return None
+
+        try:
+            payload = result_queue.get(timeout=1.0)
+        except Empty as exc:
+            raise RuntimeError("analysis worker exited without returning a result") from exc
+
+        if not payload.get("ok"):
+            raise RuntimeError(payload.get("error", "analysis worker failed"))
+
+        return payload["result"]
+
+    def _file_analysis_sync(self, file_path, config=None):
         cfg = self._merge_config(self.base_config, config or {})
         doc = pymupdf.open_document(file_path)
 
@@ -210,9 +302,9 @@ class PDFSentinel:
             "results": results,
         }
 
-        return json.dumps(response, indent=4, ensure_ascii=False) if json_response else response
+        return response
 
-    def page_analysis(self, file_path, page, config=None, json_response=False):
+    def _page_analysis_sync(self, file_path, page, config=None):
         cfg = self._merge_config(self.base_config, config or {})
         doc = pymupdf.open_document(file_path)
         total_pages = int(getattr(doc, "page_count", 0) or 0)
@@ -234,24 +326,69 @@ class PDFSentinel:
                     "raster_estimate_pixels_300dpi": 0,
                 },
             }
-            return json.dumps(result, indent=4, ensure_ascii=False) if json_response else result
+            return result
 
         result = self._analyze_page(file_path, doc, page - 1, cfg, include_file_name=True)
+        return result
+
+    def file_analysis(self, file_path, config=None, json_response=False, timeout_seconds=None):
+        cfg = self._merge_config(self.base_config, config or {})
+        effective_timeout = self._resolve_timeout_seconds(cfg, timeout_seconds)
+
+        if effective_timeout is None:
+            response = self._file_analysis_sync(file_path, config=config)
+        else:
+            response = self._run_with_timeout(
+                _run_file_analysis_worker,
+                (file_path, self.base_config, self.advanced_config, config),
+                effective_timeout,
+            )
+            if response is None:
+                response = self._build_timeout_file_result(file_path, effective_timeout)
+
+        return json.dumps(response, indent=4, ensure_ascii=False) if json_response else response
+
+    def page_analysis(self, file_path, page, config=None, json_response=False, timeout_seconds=None):
+        cfg = self._merge_config(self.base_config, config or {})
+        effective_timeout = self._resolve_timeout_seconds(cfg, timeout_seconds)
+
+        if effective_timeout is None:
+            result = self._page_analysis_sync(file_path, page=page, config=config)
+        else:
+            result = self._run_with_timeout(
+                _run_page_analysis_worker,
+                (file_path, page, self.base_config, self.advanced_config, config),
+                effective_timeout,
+            )
+            if result is None:
+                result = self._build_timeout_page_result(file_path, page, effective_timeout)
+
         return json.dumps(result, indent=4, ensure_ascii=False) if json_response else result
 
-    def is_file_safe(self, file_path, config=None, json_response=False):
-        analysis = self.file_analysis(file_path, config, json_response=False)
+    def is_file_safe(self, file_path, config=None, json_response=False, timeout_seconds=None):
+        analysis = self.file_analysis(
+            file_path,
+            config=config,
+            json_response=False,
+            timeout_seconds=timeout_seconds,
+        )
+        root_errors = analysis.get("errors", [])
+        root_errors_advanced = analysis.get("errors_advanced", [])
         unsafety_pages = [
             {"page": r["page"], "errors": r["errors"]}
             for r in analysis["results"]
             if not r["is_page_safety"]
         ]
+        if root_errors:
+            unsafety_pages.insert(0, {"page": None, "errors": root_errors})
 
         unsafety_pages_adv = [
             {"page": r["page"], "errors_advanced": r.get("errors_advanced", [])}
             for r in analysis["results"]
             if not r.get("is_page_safety_advanced", True)
         ]
+        if root_errors_advanced:
+            unsafety_pages_adv.insert(0, {"page": None, "errors_advanced": root_errors_advanced})
 
         result = {
             "file_name": analysis["file_name"],
@@ -264,6 +401,12 @@ class PDFSentinel:
 
         return json.dumps(result, indent=4, ensure_ascii=False) if json_response else result
 
-    def is_page_safe(self, file_path, page, config=None, json_response=False):
-        result = self.page_analysis(file_path, page, config, json_response=False)
+    def is_page_safe(self, file_path, page, config=None, json_response=False, timeout_seconds=None):
+        result = self.page_analysis(
+            file_path,
+            page,
+            config=config,
+            json_response=False,
+            timeout_seconds=timeout_seconds,
+        )
         return json.dumps(result, indent=4, ensure_ascii=False) if json_response else result
