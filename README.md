@@ -66,9 +66,13 @@ No error aggregation is done at the file root; reasons live on each page result.
 
 ## Public API
 
-### 1) `file_analysis(file_path, config=None, json_response=False)`
+### 1) `file_analysis(file_path, config=None, json_response=False, timeout_seconds=None)`
 
 Runs a full scan of all pages and returns per-page results.
+
+PDF Sentinel applies a `30` second document load timeout by default. You can
+override it per call with `timeout_seconds`. If the analysis exceeds the active
+timeout, the file is marked unsafe.
 
 **Returns (dict / JSON):**
 
@@ -107,7 +111,7 @@ Runs a full scan of all pages and returns per-page results.
 
 ---
 
-### 2) `page_analysis(file_path, page, config=None, json_response=False)`
+### 2) `page_analysis(file_path, page, config=None, json_response=False, timeout_seconds=None)`
 
 Runs a detailed scan of a single page (1-based index).
 
@@ -160,9 +164,13 @@ If the page index is invalid, the method returns:
 }
 ```
 
+`page_analysis(...)` also uses the default `30` second timeout unless you
+override it with `timeout_seconds`. If the analysis exceeds the active timeout,
+the page is returned as unsafe with a `document_load_timeout:<seconds>s` error.
+
 ---
 
-### 3) `is_file_safe(file_path, config=None, json_response=False)`
+### 3) `is_file_safe(file_path, config=None, json_response=False, timeout_seconds=None)`
 
 Convenience method that returns only the unsafe pages (default + advanced).
 Useful for fast checks or CLI output.
@@ -189,7 +197,7 @@ Useful for fast checks or CLI output.
 
 ---
 
-### 4) `is_page_safe(file_path, page, config=None, json_response=False)`
+### 4) `is_page_safe(file_path, page, config=None, json_response=False, timeout_seconds=None)`
 
 Convenience method for a single page.
 This currently returns the same structure as `page_analysis(...)`.
@@ -223,9 +231,18 @@ sentinel.is_file_safe(
         "max_page_size": 1800,
         "max_image_pixels": 10_000_000,
         "max_vectors_operations": 1000,
-        "max_raster_pixels": 20_000_000
+        "max_raster_pixels": 20_000_000,
+        "document_load_timeout_seconds": 30
     }
 )
+```
+
+PDF Sentinel now applies a default document load timeout automatically.
+You can also override it per call when needed:
+
+```python
+sentinel.is_file_safe("samples/test.pdf", timeout_seconds=30)
+sentinel.page_analysis("samples/test.pdf", 1, timeout_seconds=30)
 ```
 
 | Parameter               | Default    | Description                                  |
@@ -234,6 +251,7 @@ sentinel.is_file_safe(
 | max_image_pixels       | 20000000   | Max pixels for a single embedded image       |
 | max_vectors_operations | 1500       | Max allowed vector drawing operations        |
 | max_raster_pixels      | 30000000   | Estimated raster size (300 DPI)              |
+| document_load_timeout_seconds | 30 | Max seconds allowed to open/analyze a PDF |
 
 ---
 
