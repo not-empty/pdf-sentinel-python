@@ -1,6 +1,6 @@
 [project]
 name = "PDFSentinel"
-version = "3.0.0"
+version = "3.0.1"
 authors = [
   { name="Not Empty Foundation", email="dev@not-empty.org" },
 ]
